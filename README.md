@@ -57,6 +57,27 @@ make run      # то же самое
 | Клавиатура | Включить режим, кликнуть по Сайори, затем стрелки/WASD/Пробел |
 | Показать/скрыть | Клик по иконке в трее |
 
+## Настройки
+
+ПКМ по Сайори (или трей) → **Настройки…** открывает окно с вкладками, где можно
+настроить буквально всё. Кнопки: **Сброс** (вернуть значения по умолчанию в форме),
+**Применить** (применить и сохранить), **Закрыть**.
+
+- **Физика:** гравитация, сопротивление воздуха, трение, отскок от пола/стен/потолка,
+  макс. скорости, сила прыжка, множитель силы инерции (бросок), сглаживание
+  перетаскивания, скорость ходьбы, силы тычка и двойного клика.
+- **Поведение:** пауза до действия (мин/макс), дистанция следования, скорость текста
+  в облачке, время показа облачка, макс. сердечек, вкл/выкл сердечки, тень и её
+  непрозрачность, случайные действия.
+- **Управление:** ускорение с клавиатуры, вкл/выкл управление с клавиатуры и
+  следование за мышью.
+- **Внешний вид:** масштаб Сайори (0.4–2.0, спрайты пересобираются на лету),
+  «всегда поверх окон».
+- **Реплики:** тумблер включения, таблица с кнопками Добавить/Изменить/Удалить и
+  многострочное поле (одна строка = одна реплика) с кнопкой «Применить из текста».
+
+Настройки хранятся в `~/.config/sayori-pet/settings.ini` и загружаются при старте.
+
 ## Структура проекта
 
 ```
@@ -133,6 +154,24 @@ is needed at runtime and no raster image loader for gdk-pixbuf is required.
 | Menu | RMB on Sayori |
 | Keyboard | Enable mode, click Sayori, then arrows/WASD/Space |
 | Show/hide | Click the tray icon |
+
+## Settings
+
+Right-click Sayori (or the tray icon) → **Settings…** opens a tabbed window where you
+can tune literally everything. Buttons: **Reset** (restore defaults in the form),
+**Apply** (apply and save), **Close**.
+
+- **Physics:** gravity, air drag, friction, floor/wall/ceiling bounce, max velocities,
+  jump force, inertia (throw) multiplier, drag smoothing, walk speed, poke and
+  double-click forces.
+- **Behavior:** idle delay (min/max), follow distance, bubble text speed, bubble hold
+  time, max hearts, hearts/shadow toggles, shadow opacity, random actions.
+- **Controls:** keyboard acceleration, keyboard-control and follow-cursor toggles.
+- **Appearance:** Sayori scale (0.4–2.0, sprites rebuilt on the fly), "always on top".
+- **Phrases:** enable toggle, a table with Add/Edit/Delete buttons and a multiline
+  field (one phrase per line) with an "Apply from text" button.
+
+Settings are stored in `~/.config/sayori-pet/settings.ini` and loaded on startup.
 
 ## Project layout
 
