@@ -11,14 +11,22 @@
 #define FRAME_MS 16
 #define MAX_HEARTS 16
 #define DRAG_EASE 0.55
-#define WALK_SPEED 2.4
-#define GRAVITY 0.9
-#define JUMP_VEL (-10.0)
+#define WALK_SPEED 2.6
+#define GRAVITY 0.55
+#define AIR_DRAG 0.999
+#define GROUND_FRICTION 0.80
+#define BOUNCE_FLOOR 0.50
+#define BOUNCE_WALL 0.62
+#define BOUNCE_CEIL 0.45
+#define JUMP_VEL (-10.5)
+#define MAX_VX 24.0
+#define MAX_VY 28.0
+#define KB_ACCEL 0.75
 
 static const double VAR_SX[NVAR] = {1.00, 0.94, 1.08, 0.98};
 static const double VAR_SY[NVAR] = {1.00, 1.10, 0.88, 1.03};
 
-typedef enum { ST_IDLE, ST_WALK, ST_JUMP, ST_FALL, ST_LAND, ST_DRAG } State;
+typedef enum { ST_IDLE, ST_WALK, ST_AIR, ST_LAND, ST_DRAG } State;
 
 typedef struct {
     GdkPixbuf *pb;
@@ -29,10 +37,7 @@ typedef struct {
 
 typedef struct {
     GtkWidget *win;
-    double x, y;
-    double vy;
-    double phase;
-    double life, maxlife;
+    double x, y, vy, phase, life, maxlife;
 } Heart;
 
 static const char *LINES[] = {
@@ -56,51 +61,42 @@ static const char *LINES[] = {
 #define N_LINES ((int)(sizeof(LINES) / sizeof(LINES[0])))
 
 typedef struct {
-    GtkWidget *win;
-    GtkWidget *shadow;
-    GtkWidget *bubble;
-    GtkWidget *pet_menu;
+    GtkWidget *win, *shadow, *bubble, *pet_menu;
     GtkStatusIcon *tray;
     GRand *rng;
 
     Variant var[2][NVAR];
-    int W, H;
-    int feet_offset;
+    int W, H, feet_offset;
     double ground_win_y;
-    int facing;
-    int vi;
+    int facing, vi, applied_facing, applied_vi;
 
     double win_x, win_y;
+    double vx, vy;
     double tgt_x, tgt_y;
-    int last_wx, last_wy;
-    double vy;
     State st;
-    int state_timer;
-    int land_timer;
-    int jump_timer;
+    int state_timer, land_timer;
     double walk_target;
-    long tick;
-    double bob;
+    long tick, bob;
 
-    gboolean dragging;
-    gboolean drag_moved;
-    int grab_dx, grab_dy;
-    int press_root_x, press_root_y;
+    gboolean dragging, drag_moved;
+    int grab_dx, grab_dy, press_root_x, press_root_y;
+    double drag_vx, drag_vy, last_mx, last_my;
+    gint64 last_motion_us;
 
-    gboolean follow;
-    gboolean composited;
+    gboolean follow, kb_mode, key_left, key_right, composited;
 
     char full_text[512];
-    int full_chars;
-    int reveal;
-    int bubble_timer;
+    int full_chars, reveal, bubble_timer, bubble_w, bubble_h;
     gboolean bubble_visible;
-    int bubble_w, bubble_h;
 
     GList *hearts;
     int heart_count;
 
+    int shadow_size_w, shadow_size_h;
+    double shadow_op;
+
     int wa_x, wa_y, wa_w, wa_h;
+    int last_wx, last_wy;
 } Pet;
 
 static Pet P;
@@ -120,14 +116,11 @@ static GdkPixbuf *pixbuf_from_rgba(const unsigned char *data, int w, int h)
 
 static XRectangle *pixbuf_input_rects(GdkPixbuf *pb, int ox, int oy, int *out_n)
 {
-    int w = gdk_pixbuf_get_width(pb);
-    int h = gdk_pixbuf_get_height(pb);
-    int stride = gdk_pixbuf_get_rowstride(pb);
-    int nch = gdk_pixbuf_get_n_channels(pb);
+    int w = gdk_pixbuf_get_width(pb), h = gdk_pixbuf_get_height(pb);
+    int stride = gdk_pixbuf_get_rowstride(pb), nch = gdk_pixbuf_get_n_channels(pb);
     guchar *px = gdk_pixbuf_get_pixels(pb);
     size_t cap = 1024, n = 0;
     XRectangle *r = g_new0(XRectangle, cap);
-
     for (int y = 0; y < h; y++) {
         int run = -1;
         for (int x = 0; x <= w; x++) {
@@ -150,23 +143,17 @@ static XRectangle *pixbuf_input_rects(GdkPixbuf *pb, int ox, int oy, int *out_n)
     return r;
 }
 
-static void set_input_shape(GtkWidget *w, XRectangle *rects, int n)
+static void set_shape_rects(GtkWidget *w, int kind, XRectangle *rects, int n)
 {
     GdkWindow *gw = gtk_widget_get_window(w);
     if (!gw || !GDK_IS_X11_WINDOW(gw)) return;
     Display *dpy = GDK_WINDOW_XDISPLAY(gw);
     Window xw = GDK_WINDOW_XID(gw);
-    XShapeCombineRectangles(dpy, xw, ShapeInput, 0, 0, rects, n, ShapeSet, Unsorted);
+    XShapeCombineRectangles(dpy, xw, kind, 0, 0, rects, n, ShapeSet, Unsorted);
 }
 
-static void set_bounding_shape(GtkWidget *w, XRectangle *rects, int n)
-{
-    GdkWindow *gw = gtk_widget_get_window(w);
-    if (!gw || !GDK_IS_X11_WINDOW(gw)) return;
-    Display *dpy = GDK_WINDOW_XDISPLAY(gw);
-    Window xw = GDK_WINDOW_XID(gw);
-    XShapeCombineRectangles(dpy, xw, ShapeBounding, 0, 0, rects, n, ShapeSet, Unsorted);
-}
+static void set_input_shape(GtkWidget *w, XRectangle *rects, int n) { set_shape_rects(w, ShapeInput, rects, n); }
+static void set_bounding_shape(GtkWidget *w, XRectangle *rects, int n) { set_shape_rects(w, ShapeBounding, rects, n); }
 
 static void apply_transparent_css(GtkWidget *w)
 {
@@ -190,11 +177,7 @@ static void style_overlay(GtkWidget *w)
     apply_transparent_css(w);
 }
 
-static void on_overlay_realize(GtkWidget *w, gpointer data)
-{
-    (void)data;
-    set_input_shape(w, NULL, 0);
-}
+static void on_overlay_realize(GtkWidget *w, gpointer data) { (void)data; set_input_shape(w, NULL, 0); }
 
 static void pet_apply_variant(Pet *p)
 {
@@ -218,12 +201,7 @@ static gboolean pet_draw(GtkWidget *w, cairo_t *cr, gpointer data)
     return FALSE;
 }
 
-static void pet_realize(GtkWidget *w, gpointer data)
-{
-    (void)w;
-    Pet *p = data;
-    pet_apply_variant(p);
-}
+static void pet_realize(GtkWidget *w, gpointer data) { (void)w; pet_apply_variant(data); }
 
 static void get_cursor(int *sx, int *sy)
 {
@@ -234,6 +212,39 @@ static void get_cursor(int *sx, int *sy)
 }
 
 static void say_random(Pet *p);
+static void spawn_hearts(Pet *p, int n);
+
+static gboolean grounded(Pet *p)
+{
+    return (p->st == ST_IDLE || p->st == ST_WALK || p->st == ST_LAND) &&
+           p->win_y >= p->ground_win_y - 1.0;
+}
+
+static void land(Pet *p, double impact)
+{
+    p->win_y = p->ground_win_y;
+    p->vy = 0;
+    p->land_timer = clampi((int)(impact * 1.4), 4, 16);
+    p->st = ST_LAND;
+    if (impact > 5.0) spawn_hearts(p, 2);
+}
+
+static void select_variant(Pet *p)
+{
+    int vi = 0;
+    if (p->st == ST_AIR) {
+        if (p->vy < -7.0) vi = 1;
+        else if (p->vy > 7.0) vi = 3;
+    } else if (p->st == ST_LAND) {
+        vi = (p->land_timer > 5) ? 2 : 3;
+    }
+    if (p->facing != p->applied_facing || vi != p->applied_vi) {
+        p->vi = vi;
+        p->applied_facing = p->facing;
+        p->applied_vi = vi;
+        pet_apply_variant(p);
+    }
+}
 
 static void rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r)
 {
@@ -252,8 +263,7 @@ static gboolean bubble_draw(GtkWidget *w, cairo_t *cr, gpointer data)
     GtkAllocation a;
     gtk_widget_get_allocation(p->bubble, &a);
     double pad = 12, radius = 12, tail = 11;
-    double bw = a.width - 2, bh = a.height - tail - 2;
-    double x = 1, y = 1;
+    double bw = a.width - 2, bh = a.height - tail - 2, x = 1, y = 1;
 
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -326,7 +336,7 @@ static void show_bubble(Pet *p, const char *text)
     int tw, th;
     measure_text(p, p->full_text, &tw, &th);
     p->bubble_w = tw + 2;
-    p->bubble_h = th + 11 + 2;
+    p->bubble_h = th + 13;
     gtk_window_resize(GTK_WINDOW(p->bubble), p->bubble_w, p->bubble_h);
     gtk_widget_show_all(p->bubble);
     set_input_shape(p->bubble, NULL, 0);
@@ -335,23 +345,17 @@ static void show_bubble(Pet *p, const char *text)
     gtk_widget_queue_draw(p->bubble);
 }
 
-static void hide_bubble(Pet *p)
-{
-    p->bubble_visible = FALSE;
-    gtk_widget_hide(p->bubble);
-}
+static void hide_bubble(Pet *p) { p->bubble_visible = FALSE; gtk_widget_hide(p->bubble); }
 
 static gboolean shadow_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 {
-    (void)w;
-    Pet *p = data;
+    (void)w; (void)data;
     GtkAllocation a;
-    gtk_widget_get_allocation(p->shadow, &a);
+    gtk_widget_get_allocation(P.shadow, &a);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-
     double cx = a.width / 2.0, cy = a.height / 2.0;
     double rx = a.width / 2.0, ry = a.height / 2.0;
     for (int i = 6; i >= 0; i--) {
@@ -369,15 +373,14 @@ static gboolean shadow_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
 static gboolean heart_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 {
-    (void)w;
     GtkAllocation a;
-    gtk_widget_get_allocation(GTK_WIDGET(data), &a);
+    gtk_widget_get_allocation(w, &a);
+    (void)data;
     double W = a.width, H = a.height;
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-
     cairo_save(cr);
     cairo_translate(cr, W / 2.0, H / 2.0);
     cairo_scale(cr, W / 24.0, H / 24.0);
@@ -408,11 +411,11 @@ static void spawn_hearts(Pet *p, int n)
         gtk_window_set_default_size(GTK_WINDOW(h->win), size, size);
         gtk_window_resize(GTK_WINDOW(h->win), size, size);
         gtk_window_set_opacity(GTK_WINDOW(h->win), 0.95);
-        g_signal_connect(h->win, "draw", G_CALLBACK(heart_draw), h->win);
+        g_signal_connect(h->win, "draw", G_CALLBACK(heart_draw), NULL);
         g_signal_connect(h->win, "realize", G_CALLBACK(on_overlay_realize), NULL);
         h->x = p->win_x + p->W / 2 + g_rand_double_range(p->rng, -22, 22);
         h->y = p->win_y + 14 + g_rand_double_range(p->rng, -6, 6);
-        h->vy = g_rand_double_range(p->rng, 1.4, 2.4);
+        h->vy = g_rand_double_range(p->rng, 1.4, 2.6);
         h->phase = g_rand_double_range(p->rng, 0, 6.28);
         h->maxlife = g_rand_double_range(p->rng, 55, 85);
         h->life = h->maxlife;
@@ -439,12 +442,23 @@ static void update_hearts(Pet *p)
             p->heart_count--;
             g_free(h);
         } else {
-            double o = h->life / h->maxlife;
-            gtk_window_set_opacity(GTK_WINDOW(h->win), clampd(o, 0.05, 0.95));
+            double o = clampd(h->life / h->maxlife, 0.05, 0.95);
+            gtk_window_set_opacity(GTK_WINDOW(h->win), o);
             gtk_window_move(GTK_WINDOW(h->win), (int)h->x, (int)h->y);
         }
         it = next;
     }
+}
+
+static void say_random(Pet *p) { show_bubble(p, LINES[g_rand_int_range(p->rng, 0, N_LINES)]); }
+
+static void poke(Pet *p)
+{
+    p->vx = g_rand_double_range(p->rng, -6, 6);
+    p->vy = g_rand_double_range(p->rng, -9, -6);
+    p->st = ST_AIR;
+    say_random(p);
+    spawn_hearts(p, 2);
 }
 
 static void pick_action(Pet *p)
@@ -452,8 +466,8 @@ static void pick_action(Pet *p)
     int r = (int)g_rand_int_range(p->rng, 0, 100);
     if (p->follow) {
         if (r < 55) say_random(p);
-        else if (r < 80) { p->st = ST_JUMP; p->vy = JUMP_VEL; p->jump_timer = 0; }
-        else { p->facing ^= 1; pet_apply_variant(p); }
+        else if (r < 80) { p->vy = JUMP_VEL; p->st = ST_AIR; }
+        else { p->facing ^= 1; }
         return;
     }
     if (r < 42) {
@@ -463,54 +477,42 @@ static void pick_action(Pet *p)
         p->walk_target = g_rand_int_range(p->rng, lo, hi + 1);
         p->st = ST_WALK;
     } else if (r < 64) {
-        p->st = ST_JUMP;
         p->vy = JUMP_VEL;
-        p->jump_timer = 0;
+        p->st = ST_AIR;
     } else if (r < 80) {
         p->facing ^= 1;
-        pet_apply_variant(p);
         p->state_timer = g_rand_int_range(p->rng, 30, 80);
     } else {
         say_random(p);
     }
 }
 
-static void say_random(Pet *p)
+static void on_press(GtkWidget *w, GdkEventButton *ev, gpointer data);
+static gboolean on_press_ev(GtkWidget *w, GdkEventButton *ev, gpointer data)
 {
-    show_bubble(p, LINES[g_rand_int_range(p->rng, 0, N_LINES)]);
+    on_press(w, ev, data);
+    return TRUE;
 }
 
-static void land(Pet *p)
-{
-    p->win_y = p->ground_win_y;
-    p->vy = 0;
-    p->st = ST_LAND;
-    p->land_timer = 9;
-    if (g_rand_int_range(p->rng, 0, 100) < 35) spawn_hearts(p, 2);
-}
-
-static void select_variant(Pet *p)
-{
-    int vi = 0;
-    if (p->st == ST_JUMP) vi = (p->vy < 0) ? 1 : 0;
-    else if (p->st == ST_FALL) vi = 1;
-    else if (p->st == ST_LAND) vi = (p->land_timer > 4) ? 2 : 3;
-    if (vi != p->vi) {
-        p->vi = vi;
-        pet_apply_variant(p);
-    }
-}
-
-static gboolean on_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
+static void on_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
 {
     (void)w;
     Pet *p = data;
-    if (ev->type != GDK_BUTTON_PRESS) return FALSE;
+    if (ev->type == GDK_2BUTTON_PRESS && ev->button == 1) {
+        p->vx = g_rand_double_range(p->rng, -5, 5);
+        p->vy = -13.0;
+        p->st = ST_AIR;
+        spawn_hearts(p, 3);
+        say_random(p);
+        return;
+    }
+    if (ev->type != GDK_BUTTON_PRESS) return;
     if (ev->button == 3) {
         gtk_menu_popup_at_pointer(GTK_MENU(p->pet_menu), (GdkEvent *)ev);
-        return TRUE;
+        return;
     }
     if (ev->button == 1) {
+        if (p->kb_mode) gtk_window_present(GTK_WINDOW(p->win));
         p->dragging = TRUE;
         p->drag_moved = FALSE;
         p->press_root_x = (int)ev->x_root;
@@ -519,11 +521,15 @@ static gboolean on_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
         p->grab_dy = (int)ev->y_root - (int)p->win_y;
         p->tgt_x = p->win_x;
         p->tgt_y = p->win_y;
-        p->st = ST_DRAG;
+        p->drag_vx = 0;
+        p->drag_vy = 0;
+        p->last_motion_us = 0;
+        p->last_mx = ev->x_root;
+        p->last_my = ev->y_root;
+        p->vx = 0;
         p->vy = 0;
-        return TRUE;
+        p->st = ST_DRAG;
     }
-    return FALSE;
 }
 
 static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data)
@@ -533,6 +539,21 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data)
     if (!p->dragging) return FALSE;
     if (abs((int)ev->x_root - p->press_root_x) > 3 || abs((int)ev->y_root - p->press_root_y) > 3)
         p->drag_moved = TRUE;
+
+    gint64 now = g_get_monotonic_time();
+    if (p->last_motion_us) {
+        double dtms = (now - p->last_motion_us) / 1000.0;
+        if (dtms > 1.0 && dtms < 150.0) {
+            double ivx = (ev->x_root - p->last_mx) / dtms * FRAME_MS;
+            double ivy = (ev->y_root - p->last_my) / dtms * FRAME_MS;
+            p->drag_vx = p->drag_vx * 0.55 + ivx * 0.45;
+            p->drag_vy = p->drag_vy * 0.55 + ivy * 0.45;
+        }
+    }
+    p->last_motion_us = now;
+    p->last_mx = ev->x_root;
+    p->last_my = ev->y_root;
+
     p->tgt_x = (double)ev->x_root - p->grab_dx;
     p->tgt_y = (double)ev->y_root - p->grab_dy;
     p->tgt_x = clampd(p->tgt_x, p->wa_x, p->wa_x + p->wa_w - p->W);
@@ -547,17 +568,87 @@ static gboolean on_release(GtkWidget *w, GdkEventButton *ev, gpointer data)
     if (ev->button != 1 || !p->dragging) return FALSE;
     p->dragging = FALSE;
     if (!p->drag_moved) {
-        say_random(p);
-        spawn_hearts(p, 3);
-        p->st = ST_JUMP;
-        p->vy = JUMP_VEL;
-        p->jump_timer = 0;
+        poke(p);
     } else {
-        p->st = ST_FALL;
-        p->vy = 0;
-        if (p->win_y >= p->ground_win_y - 1) land(p);
+        p->vx = clampd(p->drag_vx, -MAX_VX, MAX_VX);
+        p->vy = clampd(p->drag_vy, -MAX_VY, MAX_VY);
+        p->win_x = clampd(p->tgt_x, p->wa_x, p->wa_x + p->wa_w - p->W);
+        p->st = ST_AIR;
     }
     return TRUE;
+}
+
+static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
+{
+    (void)w;
+    Pet *p = data;
+    if (!p->kb_mode) return FALSE;
+    switch (ev->keyval) {
+    case GDK_KEY_Left: case GDK_KEY_a: case GDK_KEY_A: p->key_left = TRUE; return TRUE;
+    case GDK_KEY_Right: case GDK_KEY_d: case GDK_KEY_D: p->key_right = TRUE; return TRUE;
+    case GDK_KEY_Up: case GDK_KEY_w: case GDK_KEY_W: case GDK_KEY_space:
+        if (grounded(p)) { p->vy = JUMP_VEL; p->st = ST_AIR; }
+        return TRUE;
+    case GDK_KEY_Down: case GDK_KEY_s: case GDK_KEY_S:
+        if (p->st == ST_AIR) p->vy += 2.0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean on_key_release(GtkWidget *w, GdkEventKey *ev, gpointer data)
+{
+    (void)w;
+    Pet *p = data;
+    switch (ev->keyval) {
+    case GDK_KEY_Left: case GDK_KEY_a: case GDK_KEY_A: p->key_left = FALSE; return TRUE;
+    case GDK_KEY_Right: case GDK_KEY_d: case GDK_KEY_D: p->key_right = FALSE; return TRUE;
+    }
+    return FALSE;
+}
+
+static void ground_step(Pet *p)
+{
+    p->win_x += p->vx;
+    p->vx *= GROUND_FRICTION;
+    if (fabs(p->vx) < 0.06) p->vx = 0;
+    double left = p->wa_x, right = p->wa_x + p->wa_w - p->W;
+    if (p->win_x < left) { p->win_x = left; if (p->vx < 0) p->vx = -p->vx * 0.3; }
+    if (p->win_x > right) { p->win_x = right; if (p->vx > 0) p->vx = -p->vx * 0.3; }
+    p->win_y = p->ground_win_y;
+}
+
+static void air_step(Pet *p)
+{
+    p->vy += GRAVITY;
+    p->vx *= AIR_DRAG;
+    p->win_x += p->vx;
+    p->win_y += p->vy;
+
+    double left = p->wa_x, right = p->wa_x + p->wa_w - p->W;
+    if (p->win_x < left) {
+        p->win_x = left;
+        if (p->vx < 0) { p->vx = -p->vx * BOUNCE_WALL; if (fabs(p->vx) > 3) spawn_hearts(p, 1); }
+    }
+    if (p->win_x > right) {
+        p->win_x = right;
+        if (p->vx > 0) { p->vx = -p->vx * BOUNCE_WALL; if (fabs(p->vx) > 3) spawn_hearts(p, 1); }
+    }
+    if (p->win_y < p->wa_y) {
+        p->win_y = p->wa_y;
+        if (p->vy < 0) p->vy = -p->vy * BOUNCE_CEIL;
+    }
+    if (p->win_y >= p->ground_win_y) {
+        p->win_y = p->ground_win_y;
+        if (p->vy > 2.2) {
+            double imp = p->vy;
+            p->vy = -p->vy * BOUNCE_FLOOR;
+            if (fabs(p->vy) < 1.6) land(p, imp);
+            else spawn_hearts(p, 1);
+        } else {
+            land(p, p->vy < 0 ? 0 : p->vy);
+        }
+    }
 }
 
 static gboolean frame_cb(gpointer data)
@@ -565,22 +656,37 @@ static gboolean frame_cb(gpointer data)
     Pet *p = data;
     p->tick++;
 
+    if (p->kb_mode) {
+        if (p->key_left && !p->key_right) p->vx -= KB_ACCEL;
+        else if (p->key_right && !p->key_left) p->vx += KB_ACCEL;
+        p->vx = clampd(p->vx, -MAX_VX, MAX_VX);
+        if ((p->key_left || p->key_right) && p->st == ST_WALK) p->st = ST_IDLE;
+    }
+
     if (p->st == ST_DRAG) {
         p->win_x += (p->tgt_x - p->win_x) * DRAG_EASE;
         p->win_y += (p->tgt_y - p->win_y) * DRAG_EASE;
         p->bob = 0;
-    } else if (p->st == ST_JUMP) {
-        p->win_y += p->vy;
-        p->vy += GRAVITY;
-        p->jump_timer++;
-        if (p->vy > 0 && p->win_y >= p->ground_win_y) land(p);
-    } else if (p->st == ST_FALL) {
-        p->vy += GRAVITY;
-        p->win_y += p->vy;
-        if (p->win_y >= p->ground_win_y) land(p);
+        if (fabs(p->drag_vx) > 2.0) p->facing = p->drag_vx < 0 ? 1 : 0;
+    } else if (p->st == ST_AIR) {
+        air_step(p);
+        if (fabs(p->vx) > 1.2) p->facing = p->vx < 0 ? 1 : 0;
     } else if (p->st == ST_LAND) {
-        p->win_y = p->ground_win_y;
+        ground_step(p);
         if (--p->land_timer <= 0) { p->st = ST_IDLE; p->state_timer = 40; }
+    } else if (p->st == ST_WALK) {
+        double dx = p->walk_target - p->win_x;
+        int want = dx > 0 ? 0 : 1;
+        if (want != p->facing) p->facing = want;
+        if (fabs(dx) <= WALK_SPEED) {
+            p->win_x = clampd(p->walk_target, p->wa_x, p->wa_x + p->wa_w - p->W);
+            p->vx = 0;
+            p->st = ST_IDLE;
+            p->state_timer = g_rand_int_range(p->rng, 50, 150);
+        } else {
+            p->win_x += (dx > 0 ? WALK_SPEED : -WALK_SPEED);
+        }
+        p->win_y = p->ground_win_y;
     } else {
         if (p->follow) {
             int cx, cy;
@@ -590,36 +696,25 @@ static gboolean frame_cb(gpointer data)
             double center = p->win_x + p->W / 2.0;
             if (fabs(center - cx) > 55) {
                 p->walk_target = target;
-                if (p->st == ST_IDLE) { p->st = ST_WALK; }
+                if (p->st == ST_IDLE) p->st = ST_WALK;
             } else if (p->st == ST_WALK) {
                 p->st = ST_IDLE;
+                p->vx = 0;
                 p->state_timer = 40;
             }
         }
-
-        if (p->st == ST_WALK) {
-            double dx = p->walk_target - p->win_x;
-            int want = dx > 0 ? 0 : 1;
-            if (want != p->facing) { p->facing = want; pet_apply_variant(p); }
-            if (fabs(dx) <= WALK_SPEED) {
-                p->win_x = clampd(p->walk_target, p->wa_x, p->wa_x + p->wa_w - p->W);
-                p->st = ST_IDLE;
-                p->state_timer = g_rand_int_range(p->rng, 50, 150);
-            } else {
-                p->win_x += (dx > 0 ? WALK_SPEED : -WALK_SPEED);
-            }
-            p->win_y = p->ground_win_y;
-        } else if (p->st == ST_IDLE) {
-            p->win_y = p->ground_win_y;
-            p->bob = sin(p->tick * 0.08) * 1.3;
+        p->bob = sin(p->tick * 0.08) * 1.3;
+        ground_step(p);
+        p->win_y = p->ground_win_y + p->bob;
+        if (fabs(p->vx) > 1.2) p->facing = p->vx < 0 ? 1 : 0;
+        if (!(p->kb_mode && (p->key_left || p->key_right))) {
             if (--p->state_timer <= 0) pick_action(p);
         }
-        p->win_x = clampd(p->win_x, p->wa_x, p->wa_x + p->wa_w - p->W);
     }
 
     select_variant(p);
 
-    int wy = (int)lround(p->win_y + (p->st == ST_IDLE ? p->bob : 0));
+    int wy = (int)lround(p->win_y);
     int wx = (int)lround(p->win_x);
     if (wx != p->last_wx || wy != p->last_wy) {
         gtk_window_move(GTK_WINDOW(p->win), wx, wy);
@@ -627,14 +722,26 @@ static gboolean frame_cb(gpointer data)
         p->last_wy = wy;
     }
 
-    if (!p->composited) {
-        gtk_widget_hide(p->shadow);
-    } else if (p->st == ST_IDLE || p->st == ST_WALK || p->st == ST_LAND) {
-        int shw, shh;
-        gtk_window_get_size(GTK_WINDOW(p->shadow), &shw, &shh);
-        int sx = (int)(p->win_x + p->W / 2.0 - shw / 2.0);
-        int sy = (int)(p->ground_win_y + p->feet_offset - shh / 2.0 + 2);
-        gtk_window_move(GTK_WINDOW(p->shadow), sx, sy);
+    if (p->composited) {
+        double height = p->ground_win_y - p->win_y;
+        if (height < 0) height = 0;
+        double scale = clampd(1.0 - height / 650.0, 0.32, 1.0);
+        int bw = (int)(SPRITE_W * 0.7), bh = 16;
+        int sw = MAX(22, (int)lround(bw * scale));
+        int sh = MAX(8, (int)lround(bh * scale));
+        if (sw != p->shadow_size_w || sh != p->shadow_size_h) {
+            gtk_window_resize(GTK_WINDOW(p->shadow), sw, sh);
+            p->shadow_size_w = sw;
+            p->shadow_size_h = sh;
+        }
+        int gx = (int)(p->win_x + p->W / 2.0 - sw / 2.0);
+        int gy = (int)(p->ground_win_y + p->feet_offset - sh / 2 + 2);
+        gtk_window_move(GTK_WINDOW(p->shadow), gx, gy);
+        double op = clampd(scale, 0.25, 1.0);
+        if (fabs(op - p->shadow_op) > 0.02) {
+            gtk_window_set_opacity(GTK_WINDOW(p->shadow), op);
+            p->shadow_op = op;
+        }
         gtk_widget_show(p->shadow);
     } else {
         gtk_widget_hide(p->shadow);
@@ -660,7 +767,7 @@ static void menu_talk(GtkMenuItem *mi, gpointer d) { (void)mi; say_random(d); }
 static void menu_jump(GtkMenuItem *mi, gpointer d)
 {
     (void)mi; Pet *p = d;
-    if (p->st == ST_IDLE || p->st == ST_WALK) { p->st = ST_JUMP; p->vy = JUMP_VEL; p->jump_timer = 0; }
+    if (grounded(p)) { p->vy = JUMP_VEL; p->st = ST_AIR; }
 }
 static void menu_walk(GtkMenuItem *mi, gpointer d)
 {
@@ -682,23 +789,36 @@ static void menu_follow(GtkCheckMenuItem *mi, gpointer d)
     Pet *p = d;
     p->follow = gtk_check_menu_item_get_active(mi);
 }
+static void menu_kb(GtkCheckMenuItem *mi, gpointer d)
+{
+    Pet *p = d;
+    p->kb_mode = gtk_check_menu_item_get_active(mi);
+    gtk_window_set_accept_focus(GTK_WINDOW(p->win), p->kb_mode);
+    gtk_window_set_focus_on_map(GTK_WINDOW(p->win), p->kb_mode);
+    if (p->kb_mode) {
+        gtk_window_present(GTK_WINDOW(p->win));
+        show_bubble(p, "Управление: стрелки/WASD — ходьба, вверх/W/пробел — прыжок");
+    }
+}
 static void menu_quit(GtkMenuItem *mi, gpointer d) { (void)mi; (void)d; gtk_main_quit(); }
 
 static GtkWidget *build_menu(Pet *p)
 {
-    GtkWidget *m = gtk_menu_new();
-    GtkWidget *i;
+    GtkWidget *m = gtk_menu_new(), *i;
     i = gtk_menu_item_new_with_label("Поговорить");
     g_signal_connect(i, "activate", G_CALLBACK(menu_talk), p);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
-    i = gtk_menu_item_new_with_label("Прыгнуть");
+    i = gtk_menu_item_new_with_label("Подбросить");
     g_signal_connect(i, "activate", G_CALLBACK(menu_jump), p);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
     i = gtk_menu_item_new_with_label("Погулять");
     g_signal_connect(i, "activate", G_CALLBACK(menu_walk), p);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
-    i = gtk_check_menu_item_new_with_label("Следить за мышью");
+    i = gtk_check_menu_item_new_with_label("Следовать за мышью");
     g_signal_connect(i, "toggled", G_CALLBACK(menu_follow), p);
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
+    i = gtk_check_menu_item_new_with_label("Управление с клавиатуры");
+    g_signal_connect(i, "toggled", G_CALLBACK(menu_kb), p);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
     i = gtk_separator_menu_item_new();
     gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
@@ -720,6 +840,7 @@ static void tray_toggle(GtkMenuItem *mi, gpointer d)
 }
 static void tray_quit(GtkMenuItem *mi, gpointer d) { (void)mi; (void)d; gtk_main_quit(); }
 static void tray_follow(GtkCheckMenuItem *mi, gpointer d) { Pet *p = d; p->follow = gtk_check_menu_item_get_active(mi); }
+static void tray_kb(GtkCheckMenuItem *mi, gpointer d) { menu_kb(mi, d); }
 
 static void tray_popup(GtkStatusIcon *icon, guint button, guint time, gpointer d)
 {
@@ -729,9 +850,13 @@ static void tray_popup(GtkStatusIcon *icon, guint button, guint time, gpointer d
     i = gtk_menu_item_new_with_label("Показать / Скрыть");
     g_signal_connect(i, "activate", G_CALLBACK(tray_toggle), p);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
-    i = gtk_check_menu_item_new_with_label("Следить за мышью");
+    i = gtk_check_menu_item_new_with_label("Следовать за мышью");
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(i), p->follow);
     g_signal_connect(i, "toggled", G_CALLBACK(tray_follow), p);
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
+    i = gtk_check_menu_item_new_with_label("Управление с клавиатуры");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(i), p->kb_mode);
+    g_signal_connect(i, "toggled", G_CALLBACK(tray_kb), p);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), i);
     i = gtk_menu_item_new_with_label("Выход");
     g_signal_connect(i, "activate", G_CALLBACK(tray_quit), p);
@@ -758,20 +883,14 @@ static void build_variants(Pet *p)
 {
     GdkPixbuf *right = pixbuf_from_rgba(SPRITE_RGBA, SPRITE_W, SPRITE_H);
     GdkPixbuf *left = gdk_pixbuf_flip(right, TRUE);
-    int maxpw = 0, maxph = 0;
-
     for (int f = 0; f < 2; f++) {
         GdkPixbuf *src = f ? left : right;
         for (int v = 0; v < NVAR; v++) {
             int pw = MAX(1, (int)lround(SPRITE_W * VAR_SX[v]));
             int ph = MAX(1, (int)lround(SPRITE_H * VAR_SY[v]));
-            if (pw > maxpw) maxpw = pw;
-            if (ph > maxph) maxph = ph;
             p->var[f][v].pb = gdk_pixbuf_scale_simple(src, pw, ph, GDK_INTERP_BILINEAR);
         }
     }
-    (void)maxpw;
-    (void)maxph;
     g_object_unref(right);
     g_object_unref(left);
 }
@@ -789,7 +908,6 @@ static void compute_layout(Pet *p)
     p->W = maxpw + 4;
     p->H = maxph + 2;
     p->feet_offset = p->H - 2;
-
     for (int f = 0; f < 2; f++)
         for (int v = 0; v < NVAR; v++) {
             Variant *vr = &p->var[f][v];
@@ -814,10 +932,7 @@ int main(int argc, char **argv)
     if (!mon) mon = gdk_display_get_monitor(disp, 0);
     GdkRectangle geo = {0, 0, gdk_screen_width(), gdk_screen_height()};
     if (mon) gdk_monitor_get_workarea(mon, &geo);
-    p->wa_x = geo.x;
-    p->wa_y = geo.y;
-    p->wa_w = geo.width;
-    p->wa_h = geo.height;
+    p->wa_x = geo.x; p->wa_y = geo.y; p->wa_w = geo.width; p->wa_h = geo.height;
 
     build_variants(p);
     compute_layout(p);
@@ -825,10 +940,11 @@ int main(int argc, char **argv)
     p->ground_win_y = p->wa_y + p->wa_h - 6 - p->feet_offset;
     p->win_x = p->wa_x + (p->wa_w - p->W) / 2.0;
     p->win_y = p->ground_win_y;
-    p->facing = 0;
-    p->vi = 0;
-    p->last_wx = 1000000;
-    p->last_wy = 1000000;
+    p->facing = p->applied_facing = 0;
+    p->vi = p->applied_vi = 0;
+    p->last_wx = p->last_wy = 1000000;
+    p->shadow_size_w = p->shadow_size_h = -1;
+    p->shadow_op = -1;
 
     p->win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(p->win), "Сайори");
@@ -842,18 +958,19 @@ int main(int argc, char **argv)
     apply_transparent_css(p->win);
     gtk_window_set_default_size(GTK_WINDOW(p->win), p->W, p->H);
     gtk_window_resize(GTK_WINDOW(p->win), p->W, p->H);
-
-    GdkScreen *scr = gtk_widget_get_screen(p->win);
-    GdkVisual *vis = gdk_screen_get_rgba_visual(scr);
+    GdkVisual *vis = gdk_screen_get_rgba_visual(gtk_widget_get_screen(p->win));
     if (vis) gtk_widget_set_visual(p->win, vis);
 
     g_signal_connect(p->win, "draw", G_CALLBACK(pet_draw), p);
     g_signal_connect(p->win, "realize", G_CALLBACK(pet_realize), p);
-    g_signal_connect(p->win, "button-press-event", G_CALLBACK(on_press), p);
+    g_signal_connect(p->win, "button-press-event", G_CALLBACK(on_press_ev), p);
     g_signal_connect(p->win, "motion-notify-event", G_CALLBACK(on_motion), p);
     g_signal_connect(p->win, "button-release-event", G_CALLBACK(on_release), p);
+    g_signal_connect(p->win, "key-press-event", G_CALLBACK(on_key_press), p);
+    g_signal_connect(p->win, "key-release-event", G_CALLBACK(on_key_release), p);
     g_signal_connect(p->win, "delete-event", G_CALLBACK(on_delete), p);
-    gtk_widget_add_events(p->win, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
+    gtk_widget_add_events(p->win, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                  GDK_POINTER_MOTION_MASK | GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK);
 
     p->shadow = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     style_overlay(p->shadow);
@@ -861,7 +978,7 @@ int main(int argc, char **argv)
     gtk_window_resize(GTK_WINDOW(p->shadow), (int)(SPRITE_W * 0.7), 16);
     GdkVisual *v2 = gdk_screen_get_rgba_visual(gtk_widget_get_screen(p->shadow));
     if (v2) gtk_widget_set_visual(p->shadow, v2);
-    g_signal_connect(p->shadow, "draw", G_CALLBACK(shadow_draw), p);
+    g_signal_connect(p->shadow, "draw", G_CALLBACK(shadow_draw), NULL);
     g_signal_connect(p->shadow, "realize", G_CALLBACK(on_overlay_realize), NULL);
 
     p->bubble = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -885,6 +1002,8 @@ int main(int argc, char **argv)
     gtk_widget_hide(p->shadow);
     gtk_widget_hide(p->bubble);
     gtk_window_move(GTK_WINDOW(p->win), (int)p->win_x, (int)p->win_y);
+    GdkWindow *pw = gtk_widget_get_window(p->win);
+    if (pw) gdk_window_raise(pw);
 
     p->st = ST_IDLE;
     p->state_timer = 80;
